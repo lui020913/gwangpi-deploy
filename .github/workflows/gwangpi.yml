@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'probe = auth only; check = build only; deploy = approved release'
+        description: 'probe = auth; check = build; deploy = publish; verify = HTTP only; qa = browser smoke'
         type: choice
-        options: [probe, check, deploy]
+        options: [probe, check, deploy, verify, qa]
         default: probe
       version:
         description: 'Version for check mode'
@@ -147,10 +147,12 @@ jobs:
                   r=s.get(BASE+'/'+STATUS_ID,params={'alt':'media','supportsAllDrives':'true'},timeout=25);r.raise_for_status()
                   old=r.json()
                   if isinstance(old,dict):
-                      for k in ('last_check','last_deploy'):
+                      for k in ('last_check','last_deploy','last_verify','last_qa'):
                           if k in old:status[k]=old[k]
-                  if phase=='check_passed':status['last_check']={k:v for k,v in status.items() if k not in ('last_check','last_deploy')}
-                  if phase=='deploy_verified':status['last_deploy']={k:v for k,v in status.items() if k not in ('last_check','last_deploy')}
+                  if phase=='check_passed':status['last_check']={k:v for k,v in status.items() if not k.startswith('last_')}
+                  if phase=='deploy_verified':status['last_deploy']={k:v for k,v in status.items() if not k.startswith('last_')}
+                  if phase in ('deploy_verified','verify_failed'):status['last_verify']={k:v for k,v in status.items() if not k.startswith('last_')}
+                  if phase=='qa_finished':status['last_qa']={k:v for k,v in status.items() if not k.startswith('last_')}
                   r=s.patch(STATUS_URL,params={'uploadType':'media','supportsAllDrives':'true'},data=json.dumps(status,ensure_ascii=False).encode(),headers={'Content-Type':'application/json'},timeout=25);r.raise_for_status()
               print('Drive status:',phase,flush=True)
           
@@ -410,9 +412,108 @@ jobs:
               a=p.parse_args();project=a.project.expanduser().resolve();output=(a.output or project/'deploy-cloudflare').expanduser().resolve();build(project,output,a.expected_version)
           if __name__=='__main__':main()
           GP_PREPARE_PY
-          python -m py_compile deploy_fast.py prepare_fast.py
+          cat > verify_public.py <<'GP_VERIFY'
+          import json, time, os, pathlib, requests
+          from urllib.parse import urlsplit
+          from deploy_fast import Drive, validate_entries, inventory_hash, report, SITE
+          
+          def probe(path, expected=None):
+              out={'path':path}
+              try:
+                  with requests.get(SITE+path, params={'gpcheck':str(time.time_ns())}, headers={'Cache-Control':'no-cache','User-Agent':'GwangpiReleaseCheck/3'}, timeout=(10,25), allow_redirects=False,stream=True) as r:
+                      out.update(http_status=r.status_code,content_type=r.headers.get('Content-Type','')[:100])
+                      if 300<=r.status_code<400:
+                          u=urlsplit(r.headers.get('Location',''));out['redirect_host']=u.hostname;out['redirect_path']=u.path[:160]
+                      if r.status_code!=200:return out
+                      limit=65536 if expected is not None else 262144
+                      data=bytearray()
+                      for chunk in r.iter_content(8192):
+                          data.extend(chunk)
+                          if len(data)>=limit:break
+                      if expected is not None:
+                          try:
+                              v=json.loads(data);out['marker_matches']=v==expected
+                              if isinstance(v,dict):out['observed_marker']={k:str(v[k])[:120] for k in ('version','source_sha256') if k in v}
+                          except (ValueError,TypeError):out['marker_matches']=False;out['error']='invalid_json'
+                      else:out['game_html']=b'bootStart' in data or b'AD/RUSH' in data or '광피'.encode() in data
+              except requests.RequestException as e:out['error']=type(e).__name__
+              return out
+          
+          def main():
+              local=pathlib.Path('public/release-info.json')
+              if local.exists():expected=json.loads(local.read_text())
+              else:
+                  release=Drive().release()
+                  if not release or release.get('approved') is not True:report('verify_failed',reason='no_approved_release');return 1
+                  expected={'version':release['version'],'source_sha256':inventory_hash(validate_entries(release['files']))}
+              attempts=[]
+              report('verifying_public_release',built_release=expected)
+              for i in range(4):
+                  marker=probe('/release-info.json',expected);root=probe('/')
+                  attempts.append({'attempt':i+1,'marker':marker,'root':root})
+                  ok=marker.get('marker_matches') is True and root.get('http_status')==200 and root.get('game_html') is True
+                  report('deploy_verified' if ok else 'verify_pending',built_release=expected,diagnostics=attempts)
+                  if ok:return 0
+                  if i<3:time.sleep(8)
+              report('verify_failed',built_release=expected,diagnostics=attempts)
+              return 1
+          if __name__=='__main__':raise SystemExit(main())
+          GP_VERIFY
+          cat > browser_qa.mjs <<'GP_BROWSER'
+          import fs from 'node:fs';
+          import {spawn} from 'node:child_process';
+          import os from 'node:os';
+          import path from 'node:path';
+          const site='https://gwangpi.lui020913.workers.dev/';
+          const dir=fs.mkdtempSync(path.join(os.tmpdir(),'gp-qa-'));
+          const browser=process.env.GP_CHROME;
+          const result={environment:'GitHub Actions headless Chrome / software WebGL; not equivalent to PC GPU',stages:[],networkFailures:[],exceptions:[],outcome:'failed'};
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const started=Date.now(); let chrome,ws,seq=0; const pending=new Map();const requests=new Map();
+          function record(list,item){if(list.length<40)list.push(item)}
+          function safePath(s){try{const u=new URL(s);return u.origin===new URL(site).origin?u.pathname:'external'}catch{return 'unknown'}}
+          async function cmd(method,params={}){const id=++seq;return new Promise((resolve,reject)=>{const timeout=setTimeout(()=>{pending.delete(id);reject(new Error('CDP timeout: '+method))},20000);pending.set(id,{resolve,reject,timeout});ws.send(JSON.stringify({id,method,params}));});}
+          async function evalPage(expression){const r=await cmd('Runtime.evaluate',{expression,returnByValue:true});if(r.exceptionDetails)throw new Error('page evaluation failed');return r.result.value;}
+          const inspect=`(()=>{const e=id=>document.getElementById(id), t=id=>(e(id)?.textContent||'').trim().slice(0,160), visible=id=>{const x=e(id);return !!x&&!x.hidden&&getComputedStyle(x).display!=='none'&&x.getClientRects().length>0};return {title:document.title.slice(0,100),loader:visible('loader'),boot:visible('bootStart'),start:visible('start'),garage:visible('garage'),hud:visible('hud'),startDisabled:!!e('start')?.disabled,stage:t('loadTitle'),message:t('loadMessage'),progress:t('bootDiag'),canvas:!!document.querySelector('canvas')}})()`;
+          async function snapshot(stage){let state=await evalPage(inspect);result.stages.push({stage,elapsed_ms:Date.now()-started,...state});return state;}
+          async function waitFor(stage,accept,seconds){const end=Date.now()+seconds*1000;while(Date.now()<end){const s=await evalPage(inspect);if(accept(s)){await snapshot(stage);return true;}await sleep(2500);}await snapshot(stage+'_timeout');return false;}
+          try{
+            if(!browser)throw new Error('preinstalled Chrome unavailable');
+            // Only a minimal environment is passed to the public-page browser; no cloud credentials.
+            chrome=spawn(browser,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--use-angle=swiftshader','--enable-unsafe-swiftshader','--remote-debugging-port=0','--remote-debugging-address=127.0.0.1','--window-size=1280,800','--user-data-dir='+dir,'about:blank'],{stdio:'ignore',env:{PATH:process.env.PATH,HOME:dir,TMPDIR:os.tmpdir(),LANG:'C.UTF-8'}});
+            const portfile=path.join(dir,'DevToolsActivePort');for(let i=0;i<40&&!fs.existsSync(portfile);i++)await sleep(500);
+            const port=Number(fs.readFileSync(portfile,'utf8').split('\n')[0]);const pages=await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();const page=pages.find(x=>x.type==='page');
+            ws=new WebSocket(page.webSocketDebuggerUrl);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});
+            ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id){const p=pending.get(m.id);if(p){clearTimeout(p.timeout);pending.delete(m.id);m.error?p.reject(new Error('CDP command error')):p.resolve(m.result);}return;}const v=m.params||{};if(m.method==='Network.requestWillBeSent')requests.set(v.requestId,safePath(v.request?.url));if(m.method==='Network.loadingFailed')record(result.networkFailures,{path:requests.get(v.requestId),error:String(v.errorText||'').slice(0,120),canceled:!!v.canceled});if(m.method==='Network.responseReceived'&&v.response.status>=400)record(result.networkFailures,{path:safePath(v.response.url),status:v.response.status});if(m.method==='Runtime.exceptionThrown')record(result.exceptions,{type:v.exceptionDetails?.exception?.className||'exception',line:v.exceptionDetails?.lineNumber});};
+            await cmd('Page.enable');await cmd('Runtime.enable');await cmd('Network.enable');await cmd('Page.navigate',{url:site});
+            if(!await waitFor('entry',s=>s.boot,90))throw new Error('entry button unavailable');
+            await evalPage("document.getElementById('bootStart').click()");
+            if(!await waitFor('garage',s=>s.garage&&s.start&&!s.startDisabled&&!s.loader,300))throw new Error('garage not ready within test budget');
+            await evalPage("document.getElementById('start').click()");
+            if(!await waitFor('drive',s=>!s.loader&&!s.garage&&s.hud&&s.canvas,360))throw new Error('drive not ready within test budget');
+            result.outcome='smoke_passed';
+          }catch(e){result.error=String(e.message||e).slice(0,160);}
+          finally{if(ws?.readyState===1){try{const r=await cmd('Page.captureScreenshot',{format:'jpeg',quality:82});fs.writeFileSync('qa-browser-latest.jpg',Buffer.from(r.data,'base64'));}catch{}ws.close();}chrome?.kill('SIGKILL');fs.writeFileSync('qa-browser-report.json',JSON.stringify(result,null,2));console.log('QA result:',result.outcome);}
+          GP_BROWSER
+          cat > report_qa.py <<'GP_QAREPORT'
+          import os,json,pathlib
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import AuthorizedSession
+          from deploy_fast import report
+          p=pathlib.Path('qa-browser-report.json'); data=json.loads(p.read_text()) if p.exists() else {'outcome':'runner_failed'}
+          shot=pathlib.Path('qa-browser-latest.jpg');data['screenshot_uploaded']=False
+          if shot.is_file() and 0<shot.stat().st_size<5_000_000 and shot.read_bytes()[:2]==b'\xff\xd8':
+              creds=service_account.Credentials.from_service_account_info(json.loads(os.environ['GDRIVE_SERVICE_ACCOUNT_JSON']),scopes=['https://www.googleapis.com/auth/drive'])
+              with AuthorizedSession(creds) as s:
+                  r=s.patch('https://www.googleapis.com/upload/drive/v3/files/1Pg-k9zKSv3wqg96yM3gaFvMq9DZc3aWG',params={'uploadType':'media','supportsAllDrives':'true'},data=shot.read_bytes(),headers={'Content-Type':'image/jpeg'},timeout=60)
+                  data['screenshot_uploaded']=r.ok;data['screenshot_http_status']=r.status_code
+          report('qa_finished',qa=data)
+          raise SystemExit(0 if data['outcome']=='smoke_passed' and data['screenshot_uploaded'] else 1)
+          GP_QAREPORT
+          python -m py_compile deploy_fast.py prepare_fast.py verify_public.py report_qa.py
+          node --check browser_qa.mjs
       - name: Restore previously published public assets
-        if: inputs.mode != 'probe'
+        if: inputs.mode != 'probe' && inputs.mode != 'verify' && inputs.mode != 'qa'
         uses: actions/cache/restore@v4
         with:
           path: .published-cache
@@ -420,6 +521,7 @@ jobs:
           restore-keys: gp-public-v2-
       - name: Read Drive and build
         id: build
+        if: inputs.mode != 'verify' && inputs.mode != 'qa'
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           MODE: ${{ inputs.mode || 'deploy' }}
@@ -435,26 +537,12 @@ jobs:
         run: npx --yes wrangler@4 deploy --config wrangler.json
       - name: Verify deployed release
         id: verify
-        if: steps.build.outputs.ready == 'true' && (github.event_name == 'schedule' || inputs.mode == 'deploy')
+        if: inputs.mode == 'verify' || (steps.build.outputs.ready == 'true' && (github.event_name == 'schedule' || inputs.mode == 'deploy'))
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           MODE: ${{ inputs.mode || 'deploy' }}
           VERSION: ${{ inputs.version || '10.0.25-integrated' }}
-        run: |
-          python - <<'PYVERIFY'
-          import json,time,urllib.request
-          from deploy_fast import report
-          expected=json.load(open('public/release-info.json'))
-          report('verifying_public_release',built_release=expected)
-          for attempt in range(6):
-              try:
-                  with urllib.request.urlopen('https://gwangpi.lui020913.workers.dev/release-info.json?check='+str(time.time()),timeout=15) as r:
-                      if json.load(r)==expected:
-                          report('deploy_verified',built_release=expected);break
-              except Exception: pass
-              time.sleep(5)
-          else: raise SystemExit('Release marker did not match; inspect Cloudflare deployments.')
-          PYVERIFY
+        run: python -u verify_public.py
       - name: Stage only verified publicly deployed assets
         if: steps.publish.outcome == 'success' && steps.verify.outcome == 'success'
         run: |
@@ -467,7 +555,7 @@ jobs:
           path: .published-cache
           key: gp-public-v2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Report deployment failure
-        if: failure() && (steps.publish.outcome == 'failure' || steps.verify.outcome == 'failure')
+        if: failure() && steps.publish.outcome == 'failure'
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           MODE: ${{ inputs.mode || 'deploy' }}
@@ -480,3 +568,17 @@ jobs:
           from deploy_fast import report
           report('deployment_failed',publish=os.environ['PUBLISH_OUTCOME'],verify=os.environ['VERIFY_OUTCOME'])
           PYFAIL
+      - name: Browser smoke test (no rebuild)
+        id: qa
+        if: inputs.mode == 'qa' || steps.verify.outcome == 'success'
+        shell: bash
+        run: |
+          export GP_CHROME="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          timeout 14m node browser_qa.mjs
+      - name: Upload browser QA to private Drive
+        if: always() && (inputs.mode == 'qa' || steps.verify.outcome == 'success')
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          MODE: qa
+          VERSION: ${{ inputs.version || '10.0.25-integrated' }}
+        run: python report_qa.py
