@@ -1,0 +1,68 @@
+name: Gwangpi Drive release
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Deployment mode'
+        type: choice
+        options: [check, deploy]
+        default: check
+      version:
+        description: 'Version for check mode'
+        default: '10.0.25-integrated'
+        type: string
+  schedule:
+    - cron: '17 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: gwangpi-production
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install 'google-auth>=2.35,<3' 'requests>=2.32,<3'
+      - name: Read approved snapshot and build
+        id: build
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          MODE: ${{ inputs.mode || 'deploy' }}
+          VERSION: ${{ inputs.version || '10.0.25-integrated' }}
+        run: python deploy.py --mode "$MODE" --version "$VERSION"
+      - name: Save check-mode proposal
+        if: ${{ inputs.mode == 'check' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proposed-release
+          path: proposed-release.json
+          retention-days: 3
+      - name: Publish approved release
+        if: steps.build.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 15f31dd65f8c84c4873b7825a5ef8b04
+        run: npx --yes wrangler@4 deploy --config wrangler.json
+      - name: Check deployed release
+        if: steps.build.outputs.ready == 'true'
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request
+          expected=json.load(open('public/release-info.json'))
+          for attempt in range(6):
+              try:
+                  with urllib.request.urlopen('https://gwangpi.lui020913.workers.dev/release-info.json?check='+str(time.time()),timeout=15) as r:
+                      if json.load(r)==expected:
+                          print('Deployment version verified:',expected['version']); break
+              except Exception: pass
+              time.sleep(5)
+          else: raise SystemExit('Release marker did not match.')
+          PY
