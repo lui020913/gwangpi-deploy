@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Deployment mode'
+        description: 'check builds without publishing; deploy requires approved Drive marker'
         type: choice
         options: [check, deploy]
         default: check
@@ -37,22 +37,18 @@ jobs:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           MODE: ${{ inputs.mode || 'deploy' }}
           VERSION: ${{ inputs.version || '10.0.25-integrated' }}
-        run: python deploy.py --mode "$MODE" --version "$VERSION"
-      - name: Save check-mode proposal
-        if: ${{ inputs.mode == 'check' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: proposed-release
-          path: proposed-release.json
-          retention-days: 3
+        shell: bash
+        run: python deploy.py --mode "$MODE" --version "$VERSION" 2>&1 | tee build.log
       - name: Publish approved release
-        if: steps.build.outputs.ready == 'true'
+        id: publish
+        if: ${{ steps.build.outputs.ready == 'true' && (github.event_name == 'schedule' || inputs.mode == 'deploy') }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 15f31dd65f8c84c4873b7825a5ef8b04
         run: npx --yes wrangler@4 deploy --config wrangler.json
       - name: Check deployed release
-        if: steps.build.outputs.ready == 'true'
+        id: verify
+        if: ${{ steps.build.outputs.ready == 'true' && (github.event_name == 'schedule' || inputs.mode == 'deploy') }}
         run: |
           python - <<'PY'
           import json, time, urllib.request
@@ -64,5 +60,90 @@ jobs:
                           print('Deployment version verified:',expected['version']); break
               except Exception: pass
               time.sleep(5)
-          else: raise SystemExit('Release marker did not match.')
+          else: raise SystemExit('Release marker did not match; inspect Cloudflare deployments.')
+          PY
+      - name: Report results to private Drive
+        if: ${{ always() }}
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          MODE: ${{ inputs.mode || 'deploy' }}
+          VERSION: ${{ inputs.version || '10.0.25-integrated' }}
+          JOB_STATUS: ${{ job.status }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          READY: ${{ steps.build.outputs.ready }}
+        run: |
+          python - <<'PY'
+          import datetime, json, os, pathlib
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import AuthorizedSession
+          env = os.environ
+          now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          status = {
+              'schema': 'gwangpi-deploy-status-v1',
+              'reported_at': now,
+              'run_id': env['GITHUB_RUN_ID'],
+              'run_attempt': env['GITHUB_RUN_ATTEMPT'],
+              'run_url': env['GITHUB_SERVER_URL'] + '/' + env['GITHUB_REPOSITORY'] + '/actions/runs/' + env['GITHUB_RUN_ID'],
+              'mode': env['MODE'], 'requested_version': env['VERSION'],
+              'job_status': env['JOB_STATUS'],
+              'build': env['BUILD_OUTCOME'], 'publish': env['PUBLISH_OUTCOME'],
+              'verify': env['VERIFY_OUTCOME'], 'ready': env['READY'] == 'true',
+          }
+          log = pathlib.Path('build.log')
+          if log.is_file():
+              raw = log.read_text(errors='replace')[-100000:]
+              patterns = [
+                  ('No such file or directory', 'required_file_missing'),
+                  ('Missing referenced script:', 'referenced_asset_missing'),
+                  ('403 Client Error', 'drive_permission_or_api_denied'),
+                  ('404 Client Error', 'drive_file_not_found_or_not_shared'),
+                  ('401 Client Error', 'drive_authentication_failed'),
+                  ('invalid_grant', 'drive_credentials_invalid'),
+                  ('Source changed since approval', 'source_changed_since_approval'),
+                  ('Drive inventory changed during download', 'source_changed_during_download'),
+                  ('download mismatch:', 'source_integrity_failed'),
+                  ('No approved release;', 'no_approved_release'),
+                  ('Already deployed;', 'already_deployed'),
+              ]
+              status['diagnostics'] = [code for needle, code in patterns if needle in raw]
+          proposal = pathlib.Path('proposed-release.json')
+          if status['mode'] == 'check' and status['build'] == 'success' and proposal.is_file():
+              if proposal.stat().st_size > 1048576:
+                  raise SystemExit('Proposal too large')
+              record = json.loads(proposal.read_text())
+              if record.get('approved') is not False:
+                  raise SystemExit('Unexpected proposal approval state')
+              status['proposed_release'] = record
+          marker = pathlib.Path('public/release-info.json')
+          if status['build'] == 'success' and marker.is_file():
+              status['built_release'] = json.loads(marker.read_text())
+          credentials = service_account.Credentials.from_service_account_info(
+              json.loads(env['GDRIVE_SERVICE_ACCOUNT_JSON']),
+              scopes=['https://www.googleapis.com/auth/drive'])
+          session = AuthorizedSession(credentials)
+          file_id = '1EXIj1hQJWbH6KVpU2dzAlCIbOWTh1JPp'
+          previous = session.get('https://www.googleapis.com/drive/v3/files/' + file_id,
+              params={'alt':'media','supportsAllDrives':'true'}, timeout=30)
+          if not previous.ok:
+              raise SystemExit('Drive status read failed: HTTP ' + str(previous.status_code))
+          old = previous.json()
+          if isinstance(old, dict) and old.get('schema') == status['schema']:
+              for key in ('last_check', 'last_deploy'):
+                  if key in old:
+                      status[key] = old[key]
+          snapshot = {k:v for k,v in status.items() if k not in ('last_check','last_deploy')}
+          if status['mode'] == 'check':
+              status['last_check'] = snapshot
+          elif status['publish'] != 'skipped':
+              status['last_deploy'] = snapshot
+          response = session.patch(
+              'https://www.googleapis.com/upload/drive/v3/files/' + file_id,
+              params={'uploadType': 'media', 'supportsAllDrives': 'true'},
+              data=(json.dumps(status, ensure_ascii=False, indent=2)+'\n').encode('utf-8'),
+              headers={'Content-Type':'application/json'}, timeout=45)
+          if not response.ok:
+              raise SystemExit('Drive status update failed: HTTP ' + str(response.status_code))
+          print('Deployment status saved to private Drive')
           PY
